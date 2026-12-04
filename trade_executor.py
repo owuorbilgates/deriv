@@ -225,12 +225,26 @@ class TradeExecutor:
                     # Typical Deriv Differs payout ~9.9%
                     profit = round(stake * 0.099, 2) if won else -stake
                     payout = round(stake * 1.099, 2) if won else 0.0
-                else:
+                elif contract_type == SignalType.DIGITMATCH.value:
                     # DIGITMATCH wins if exit digit equals barrier
                     won = (exit_digit == barrier)
                     # Typical Deriv Match payout ~810% profit (9.10x total return)
                     profit = round(stake * 8.10, 2) if won else -stake
                     payout = round(stake * 9.10, 2) if won else 0.0
+                elif contract_type == SignalType.DIGITEVEN.value:
+                    # DIGITEVEN wins if exit digit is even (0, 2, 4, 6, 8)
+                    won = (exit_digit % 2 == 0)
+                    profit = round(stake * 0.8857, 2) if won else -stake
+                    payout = round(stake * 1.8857, 2) if won else 0.0
+                elif contract_type == SignalType.DIGITODD.value:
+                    # DIGITODD wins if exit digit is odd (1, 3, 5, 7, 9)
+                    won = (exit_digit % 2 != 0)
+                    profit = round(stake * 0.8857, 2) if won else -stake
+                    payout = round(stake * 1.8857, 2) if won else 0.0
+                else:
+                    won = False
+                    profit = -stake
+                    payout = 0.0
 
                 status = "won" if won else "lost"
                 outcome = TradeOutcome(

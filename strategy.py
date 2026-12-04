@@ -30,6 +30,8 @@ class SignalType(str, Enum):
     """Enumeration of possible strategy outputs."""
     DIGITDIFF = "DIGITDIFF"
     DIGITMATCH = "DIGITMATCH"
+    DIGITEVEN = "DIGITEVEN"
+    DIGITODD = "DIGITODD"
     WAIT = "WAIT"
 
 

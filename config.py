@@ -55,6 +55,20 @@ class TradingConfig:
     SYMBOL: str = os.getenv("DERIV_SYMBOL", "1HZ100V")
 
     # -------------------------------------------------------------------------
+    # Strategy Selection: MATCHES_DIFFERS or EVEN_ODD
+    # -------------------------------------------------------------------------
+    STRATEGY_TYPE: str = os.getenv("DERIV_STRATEGY_TYPE", "MATCHES_DIFFERS").upper()
+
+    # Even/Odd Quantitative Parity Engine Settings
+    PARITY_MIN_TICKS: int = int(os.getenv("DERIV_PARITY_MIN_TICKS", "100"))
+    PARITY_BUFFER_SIZE: int = int(os.getenv("DERIV_PARITY_BUFFER_SIZE", "2000"))
+    PARITY_MIN_EV: float = float(os.getenv("DERIV_PARITY_MIN_EV", "0.002"))
+    PARITY_REQUIRE_CONFIDENCE_HURDLE: bool = os.getenv("DERIV_PARITY_CONFIDENCE_HURDLE", "true").lower() in ("1", "true", "yes")
+    PARITY_ALLOW_EVEN: bool = os.getenv("DERIV_PARITY_ALLOW_EVEN", "true").lower() in ("1", "true", "yes")
+    PARITY_ALLOW_ODD: bool = os.getenv("DERIV_PARITY_ALLOW_ODD", "true").lower() in ("1", "true", "yes")
+    PARITY_PAYOUT_MULTIPLIER: float = float(os.getenv("DERIV_PARITY_PAYOUT_MULTIPLIER", "1.8857"))
+
+    # -------------------------------------------------------------------------
     # Strategy Mode: User selects DIFFERS (1) or MATCH (2) at startup
     # -------------------------------------------------------------------------
     STRATEGY_MODE: str = os.getenv("DERIV_STRATEGY_MODE", "DIFFERS").upper()

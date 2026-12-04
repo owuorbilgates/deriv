@@ -285,26 +285,18 @@ class DerivClient:
             except Exception as e:
                 logger.warning(f"Notice: forget request for {symbol} returned: {e}")
 
-    async def buy_contract(
+    async def fetch_proposal(
         self,
         symbol: str,
         contract_type: str,
         stake: float,
-        duration: int,
-        barrier: int,
+        duration: int = 1,
+        barrier: Optional[int] = None,
         duration_unit: str = "t",
         currency: str = "USD"
     ) -> Dict[str, Any]:
-        """
-        Request proposal and purchase contract on Deriv with real-time settlement subscription.
-        """
-        logger.info(
-            f"🛒 Constructing BUY order: Type={contract_type} | Symbol={symbol} | "
-            f"Stake=${stake:.2f} {currency} | Barrier={barrier} | Duration={duration}{duration_unit}"
-        )
-
-        # Step A: Request Price Proposal
-        proposal_req = {
+        """Request live contract pricing proposal from Deriv."""
+        proposal_req: Dict[str, Any] = {
             "proposal": 1,
             "amount": float(stake),
             "basis": "stake",
@@ -313,9 +305,78 @@ class DerivClient:
             "underlying_symbol": symbol,
             "duration": int(duration),
             "duration_unit": duration_unit,
-            "barrier": str(barrier),
             "req_id": self._next_req_id()
         }
+        if barrier is not None and contract_type not in ("DIGITEVEN", "DIGITODD"):
+            proposal_req["barrier"] = str(barrier)
+        return await self.send_request(proposal_req)
+
+    async def fetch_parity_proposals(
+        self,
+        symbol: str,
+        stake: float,
+        currency: str = "USD"
+    ) -> Dict[str, Dict[str, float]]:
+        """Fetch simultaneous live proposals for DIGITEVEN and DIGITODD."""
+        try:
+            res_even, res_odd = await asyncio.gather(
+                self.fetch_proposal(symbol, "DIGITEVEN", stake, currency=currency),
+                self.fetch_proposal(symbol, "DIGITODD", stake, currency=currency),
+                return_exceptions=True
+            )
+            out: Dict[str, Dict[str, float]] = {}
+            if isinstance(res_even, dict) and "proposal" in res_even:
+                p = res_even["proposal"]
+                out["DIGITEVEN"] = {
+                    "ask_price": float(p.get("ask_price", stake)),
+                    "payout": float(p.get("payout", stake * 1.8857)),
+                    "id": p.get("id", "")
+                }
+            if isinstance(res_odd, dict) and "proposal" in res_odd:
+                p = res_odd["proposal"]
+                out["DIGITODD"] = {
+                    "ask_price": float(p.get("ask_price", stake)),
+                    "payout": float(p.get("payout", stake * 1.8857)),
+                    "id": p.get("id", "")
+                }
+            return out
+        except Exception as e:
+            logger.warning(f"Failed to fetch parity proposals: {e}")
+            return {}
+
+    async def buy_contract(
+        self,
+        symbol: str,
+        contract_type: str,
+        stake: float,
+        duration: int,
+        barrier: Optional[int] = None,
+        duration_unit: str = "t",
+        currency: str = "USD"
+    ) -> Dict[str, Any]:
+        """
+        Request proposal and purchase contract on Deriv with real-time settlement subscription.
+        """
+        barrier_tag = f"Barrier={barrier} | " if (barrier is not None and contract_type not in ("DIGITEVEN", "DIGITODD")) else ""
+        logger.info(
+            f"🛒 Constructing BUY order: Type={contract_type} | Symbol={symbol} | "
+            f"Stake=${stake:.2f} {currency} | {barrier_tag}Duration={duration}{duration_unit}"
+        )
+
+        # Step A: Request Price Proposal
+        proposal_req: Dict[str, Any] = {
+            "proposal": 1,
+            "amount": float(stake),
+            "basis": "stake",
+            "contract_type": contract_type,
+            "currency": currency,
+            "underlying_symbol": symbol,
+            "duration": int(duration),
+            "duration_unit": duration_unit,
+            "req_id": self._next_req_id()
+        }
+        if barrier is not None and contract_type not in ("DIGITEVEN", "DIGITODD"):
+            proposal_req["barrier"] = str(barrier)
         
         prop_res = await self.send_request(proposal_req)
         if "error" in prop_res:

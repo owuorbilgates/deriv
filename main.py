@@ -22,13 +22,14 @@ import signal
 import sys
 import time
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from config import CONFIG, TradingConfig, resolve_pip_size
 from deriv_client import DerivClient
 from risk_manager import RiskManager, TradeOutcome
 from scanner import MultiMarketScanner
 from strategy import SignalType, StrategyEngine, TickData
+from parity_strategy import ParityStrategyEngine
 from trade_executor import TradeExecutor
 
 
@@ -70,16 +71,28 @@ class DerivTradingBot:
         self.config = config
         self.logger = logging.getLogger("DerivBot")
         
-        # 1. Strategy Engine (Decoupled Dynamic Match/Differs State Machine with 2-Trade Cap)
-        self.strategy = StrategyEngine(
-            buffer_size=config.DIGIT_WINDOW_SIZE,
-            differs_cold_threshold=config.DIFFERS_COLD_THRESHOLD_PERCENT,
-            match_hot_threshold=config.MATCH_HOT_THRESHOLD_PERCENT,
-            strategy_mode=config.STRATEGY_MODE,
-            blacklist_duration_trades=config.DIGIT_BLACKLIST_TRADES,
-            dynamic_mode_switch=config.DYNAMIC_MODE_SWITCH,
-            max_match_attempts=config.MATCH_MAX_ATTEMPTS
-        )
+        # 1. Strategy Engine Selection
+        if config.STRATEGY_TYPE == "EVEN_ODD":
+            self.strategy = ParityStrategyEngine(
+                min_ticks_required=config.PARITY_MIN_TICKS,
+                max_buffer_size=config.PARITY_BUFFER_SIZE,
+                min_ev_threshold=config.PARITY_MIN_EV,
+                require_confidence_hurdle=config.PARITY_REQUIRE_CONFIDENCE_HURDLE,
+                default_payout_multiplier=config.PARITY_PAYOUT_MULTIPLIER,
+                allow_even=config.PARITY_ALLOW_EVEN,
+                allow_odd=config.PARITY_ALLOW_ODD,
+                stake_amount=config.STAKE_AMOUNT
+            )
+        else:
+            self.strategy = StrategyEngine(
+                buffer_size=config.DIGIT_WINDOW_SIZE,
+                differs_cold_threshold=config.DIFFERS_COLD_THRESHOLD_PERCENT,
+                match_hot_threshold=config.MATCH_HOT_THRESHOLD_PERCENT,
+                strategy_mode=config.STRATEGY_MODE,
+                blacklist_duration_trades=config.DIGIT_BLACKLIST_TRADES,
+                dynamic_mode_switch=config.DYNAMIC_MODE_SWITCH,
+                max_match_attempts=config.MATCH_MAX_ATTEMPTS
+            )
         
         # 2. Risk Manager
         self.risk_manager = RiskManager(
@@ -136,14 +149,20 @@ class DerivTradingBot:
             exec_mode = "LIVE TRADING (Real Deriv Ticks, Real Money Contracts)"
 
         self.logger.info("=" * 80)
-        self.logger.info("🚀 DERIV QUANTITATIVE DIGIT TRADING BOT")
+        self.logger.info("🚀 DERIV QUANTITATIVE TRADING BOT")
         self.logger.info(f"Execution Mode:     [{exec_mode}]")
-        self.logger.info(f"Selected Strategy:  [{self.strategy.strategy_mode}] (Separated Mode)")
-        if self.strategy.strategy_mode == "DIFFERS":
-            self.logger.info(f"Strategy Trigger:   Cold Digits <= {self.config.DIFFERS_COLD_THRESHOLD_PERCENT:.1f}% in {self.config.DIGIT_WINDOW_SIZE} ticks")
+        if self.config.STRATEGY_TYPE == "EVEN_ODD":
+            self.logger.info(f"Active Strategy:    [EVEN/ODD - Quantitative Parity Engine]")
+            self.logger.info(f"Execution Criteria: Lower 95% Wilson Bound > Break-Even Hurdle & EV > ${self.config.PARITY_MIN_EV:.4f}")
+            self.logger.info(f"Ensemble Models:    Rolling Windows (30%), Markov Transitions (25%), Sequences (20%), Digits (15%), Regimes (10%)")
         else:
-            self.logger.info(f"Strategy Trigger:   Hot Digits >= {self.config.MATCH_HOT_THRESHOLD_PERCENT:.1f}% in {self.config.DIGIT_WINDOW_SIZE} ticks")
-        self.logger.info(f"On Loss Behavior:   Scan 13 indices for new momentum leader -> Switch market -> Continue on [{self.strategy.strategy_mode}]")
+            self.logger.info(f"Selected Strategy:  [{self.strategy.strategy_mode}] (Separated Mode)")
+            if self.strategy.strategy_mode == "DIFFERS":
+                self.logger.info(f"Strategy Trigger:   Cold Digits <= {self.config.DIFFERS_COLD_THRESHOLD_PERCENT:.1f}% in {self.config.DIGIT_WINDOW_SIZE} ticks")
+            else:
+                self.logger.info(f"Strategy Trigger:   Hot Digits >= {self.config.MATCH_HOT_THRESHOLD_PERCENT:.1f}% in {self.config.DIGIT_WINDOW_SIZE} ticks")
+        strat_name = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
+        self.logger.info(f"On Loss Behavior:   Scan 13 indices for new momentum leader -> Switch market -> Continue on [{strat_name}]")
         self.logger.info(f"Candidate Markets:  {list(self.config.SCANNER_SYMBOLS)}")
         self.logger.info(f"Anti-Revenge Guard: {self.config.DIGIT_BLACKLIST_TRADES} trades quarantine on losing digits")
         self.logger.info(f"Stake Management:   Flat ${self.config.STAKE_AMOUNT:.2f} {self.config.CURRENCY} (Zero Martingale)")
@@ -246,9 +265,16 @@ class DerivTradingBot:
                 ))
 
             self.strategy.seed_history(ticks)
+            if hasattr(self.strategy, "get_parity_dashboard"):
+                table = self.strategy.get_parity_dashboard(symbol)
+            elif hasattr(self.strategy, "get_deriv_prediction_table"):
+                table = self.strategy.get_deriv_prediction_table(symbol)
+            else:
+                table = self.strategy.get_distribution_summary()
+
             self.logger.info(
                 f"✅ Pre-seeded {len(ticks)} real ticks for [{symbol}] (pip_size={pip_size}).\n"
-                f"{self.strategy.get_deriv_prediction_table(symbol)}"
+                f"{table}"
             )
         except Exception as e:
             self.logger.warning(f"Failed to pre-seed tick history for {symbol}: {e}")
@@ -283,9 +309,10 @@ class DerivTradingBot:
     async def _on_trade_settled(self, outcome: TradeOutcome) -> None:
         """Handle post-trade events. When a loss occurs, scan for a new market while staying on the chosen strategy."""
         if outcome.status == "lost":
+            strat_label = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
             self.logger.warning(
                 f"💥 [LOSS EVENT] Trade #{outcome.contract_id} lost on [{outcome.symbol}]. "
-                f"Preserving strategy [{self.strategy.strategy_mode}] and scanning for a new market..."
+                f"Preserving strategy [{strat_label}] and scanning for a new market..."
             )
             await self._switch_market_on_loss(losing_symbol=outcome.symbol)
 
@@ -296,9 +323,10 @@ class DerivTradingBot:
                 # In offline simulation, pick a different symbol from candidate list
                 candidates = [s for s in self.config.SCANNER_SYMBOLS if s != losing_symbol]
                 new_symbol = random.choice(candidates) if candidates else losing_symbol
+                strat_label = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
                 self.logger.info(
                     f"🔄 [MARKET SWITCH ON LOSS] Offline simulation switching from [{losing_symbol}] "
-                    f"to [{new_symbol}] (Preserving [{self.strategy.strategy_mode}] strategy)..."
+                    f"to [{new_symbol}] (Preserving [{strat_label}] strategy)..."
                 )
                 self.current_symbol = new_symbol
                 pip_size = resolve_pip_size(None, self.current_symbol)
@@ -326,10 +354,11 @@ class DerivTradingBot:
             )
 
             if top_symbol != self.current_symbol:
+                strat_label = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
                 self.logger.info(
                     f"🔄 [DYNAMIC SWITCH ON LOSS] Market [{top_symbol}] is new momentum leader ({top_pct:.4f}% move)! "
                     f"Switching active instrument from [{self.current_symbol}] to [{top_symbol}] "
-                    f"(Preserving [{self.strategy.strategy_mode}] strategy)..."
+                    f"(Preserving [{strat_label}] strategy)..."
                 )
                 old_symbol = self.current_symbol
                 self.current_symbol = top_symbol
@@ -338,8 +367,9 @@ class DerivTradingBot:
                 await self._seed_market_history(self.current_symbol)
                 await self.client.subscribe_ticks(self.current_symbol)
             else:
+                strat_label = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
                 self.logger.info(
-                    f"ℹ️ Retaining active market [{self.current_symbol}] after scan. Continuing [{self.strategy.strategy_mode}]."
+                    f"ℹ️ Retaining active market [{self.current_symbol}] after scan. Continuing [{strat_label}]."
                 )
                 await self._seed_market_history(self.current_symbol)
 
@@ -375,7 +405,7 @@ class DerivTradingBot:
             f"{self.strategy.get_distribution_summary()}"
         )
 
-        if signal.signal_type in (SignalType.DIGITDIFF, SignalType.DIGITMATCH):
+        if signal.signal_type in (SignalType.DIGITDIFF, SignalType.DIGITMATCH, SignalType.DIGITEVEN, SignalType.DIGITODD):
             await self.executor.execute_signal(signal, tick, self.current_symbol)
 
     async def _run_offline_simulation_mode(self) -> None:
@@ -420,7 +450,7 @@ class DerivTradingBot:
 
             await self.executor.on_simulated_tick(tick)
 
-            if signal.signal_type in (SignalType.DIGITDIFF, SignalType.DIGITMATCH):
+            if signal.signal_type in (SignalType.DIGITDIFF, SignalType.DIGITMATCH, SignalType.DIGITEVEN, SignalType.DIGITODD):
                 await self.executor.execute_signal(signal, tick, self.current_symbol)
 
             await asyncio.sleep(1.0)
@@ -454,28 +484,49 @@ class DerivTradingBot:
         self.logger.info("=" * 80)
 
 
-def prompt_strategy_choice(default_mode: str = "DIFFERS") -> str:
-    """Prompt user interactively to choose between [1] DIFFERS and [2] MATCH."""
+def prompt_strategy_menu() -> Tuple[str, str]:
+    """
+    Prompt user interactively to choose strategy:
+    [1] MATCHES / DIFFERS (Digit Barrier Strategy)
+    [2] EVEN / ODD (Quantitative Parity Engine)
+    """
     if not sys.stdin or not sys.stdin.isatty():
-        return default_mode
+        return ("MATCHES_DIFFERS", "DIFFERS")
 
     print("\n" + "=" * 68)
     print("🎯 SELECT TRADING STRATEGY")
     print("=" * 68)
-    print("  [1] DIFFERS  - Bet on Cold Digits (<= 2.0% frequency)")
-    print("  [2] MATCH    - Bet on Hot Digits  (>= 19.0% frequency)")
+    print("  [1] MATCHES / DIFFERS  - Digit Barrier Strategy (Cold/Hot Digits)")
+    print("  [2] EVEN / ODD         - Quantitative Parity Engine (Bayesian EV+)")
     print("=" * 68)
 
     try:
-        choice = input("Enter choice [1 or 2] (default: 1 - DIFFERS): ").strip()
-        if choice in ("2", "MATCH", "match", "m", "M"):
+        choice = input("Enter choice [1 or 2] (default: 1 - MATCHES/DIFFERS): ").strip()
+        if choice in ("2", "EVEN_ODD", "even_odd", "even", "odd", "parity", "p", "P"):
+            print(">> Selected: [2] EVEN / ODD Quantitative Parity Engine\n")
+            return ("EVEN_ODD", "EVEN_ODD")
+        else:
+            print(">> Selected: [1] MATCHES / DIFFERS Strategy")
+            sub_choice = prompt_matches_differs_submode("DIFFERS")
+            return ("MATCHES_DIFFERS", sub_choice)
+    except (EOFError, KeyboardInterrupt):
+        print("\nUsing default: MATCHES / DIFFERS (DIFFERS)\n")
+        return ("MATCHES_DIFFERS", "DIFFERS")
+
+
+def prompt_matches_differs_submode(default_mode: str = "DIFFERS") -> str:
+    """Prompt user interactively to choose between [1] DIFFERS and [2] MATCH."""
+    print("  [1] DIFFERS  - Bet on Cold Digits (<= 9.0% frequency in 1000 ticks)")
+    print("  [2] MATCH    - Bet on Hot Digits  (>= 11.5% frequency in 1000 ticks)")
+    try:
+        sub = input("Enter sub-mode [1 or 2] (default: 1 - DIFFERS): ").strip()
+        if sub in ("2", "MATCH", "match", "m", "M"):
             print(">> Selected: [2] MATCH Strategy\n")
             return "MATCH"
         else:
             print(">> Selected: [1] DIFFERS Strategy\n")
             return "DIFFERS"
     except (EOFError, KeyboardInterrupt):
-        print("\nUsing default: DIFFERS\n")
         return default_mode
 
 
@@ -490,7 +541,10 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--sim", action="store_true", help="Run offline synthetic simulation (no internet required)")
     
     # Strategy & parameters
-    parser.add_argument("--mode", "-m", choices=["DIFFERS", "MATCH", "1", "2"], help="Strategy: [1] DIFFERS or [2] MATCH")
+    parser.add_argument("--strategy", "-s", choices=["MATCHES_DIFFERS", "EVEN_ODD", "parity", "matches-differs", "1", "2"], help="Strategy: [1] MATCHES_DIFFERS or [2] EVEN_ODD (parity)")
+    parser.add_argument("--mode", "-m", choices=["DIFFERS", "MATCH", "1", "2"], help="Matches/Differs sub-mode: [1] DIFFERS or [2] MATCH")
+    parser.add_argument("--parity-min-ev", type=float, help="Minimum EV threshold in USD for Parity trades (default: 0.002)")
+    parser.add_argument("--no-confidence-hurdle", action="store_true", help="Disable lower 95%% Wilson confidence bound hurdle")
     parser.add_argument("--match-cap", type=int, default=2, help="Max Match trades before reverting to Differs (default: 2)")
     parser.add_argument("--window-size", "--ticks", type=int, help="Rolling digit history window size (default: 1000 ticks to match Deriv platform)")
     parser.add_argument("--symbol", type=str, help="Initial Volatility Index (e.g. R_100)")
@@ -517,11 +571,27 @@ async def main() -> None:
         overrides["SIMULATION_MODE"] = True
         overrides["PAPER_TRADING_MODE"] = False
 
-    if args.mode:
-        selected_mode = "DIFFERS" if args.mode in ("1", "DIFFERS") else "MATCH"
+    # Strategy Type & Sub-mode parsing
+    if args.strategy:
+        if args.strategy in ("2", "EVEN_ODD", "parity"):
+            strat_type = "EVEN_ODD"
+            strat_mode = "EVEN_ODD"
+        else:
+            strat_type = "MATCHES_DIFFERS"
+            strat_mode = "DIFFERS" if (not args.mode or args.mode in ("1", "DIFFERS")) else "MATCH"
+    elif args.mode:
+        strat_type = "MATCHES_DIFFERS"
+        strat_mode = "DIFFERS" if args.mode in ("1", "DIFFERS") else "MATCH"
     else:
-        selected_mode = prompt_strategy_choice(CONFIG.STRATEGY_MODE)
-    overrides["STRATEGY_MODE"] = selected_mode
+        strat_type, strat_mode = prompt_strategy_menu()
+
+    overrides["STRATEGY_TYPE"] = strat_type
+    overrides["STRATEGY_MODE"] = strat_mode
+
+    if args.parity_min_ev is not None:
+        overrides["PARITY_MIN_EV"] = args.parity_min_ev
+    if args.no_confidence_hurdle:
+        overrides["PARITY_REQUIRE_CONFIDENCE_HURDLE"] = False
     if args.window_size:
         overrides["DIGIT_WINDOW_SIZE"] = args.window_size
     if args.match_cap:

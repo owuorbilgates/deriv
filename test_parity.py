@@ -12,7 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from parity_analyzer import ParityAnalyzer, RegimeStatus
 from parity_probability import EnsembleForecast, ParityProbabilityEngine
 from parity_strategy import ParityStrategyEngine
-from parity_backtest import ParityBacktester
+from parity_backtest import (
+    ParityBacktester,
+    binomial_one_sided_pvalue,
+    chi2_sf,
+    run_randomness_tests,
+)
 from strategy import SignalType, TickData
 
 
@@ -246,6 +251,47 @@ class TestParityBacktester(unittest.TestCase):
         self.assertIn("brier_score", results)
         self.assertIn("win_rate_pct", results)
         self.assertIn("net_profit_usd", results)
+        self.assertIn("binom_p_vs_50", results)
+        self.assertIn("binom_p_vs_breakeven", results)
+
+    def test_statistical_helpers_and_randomness_suite(self):
+        # Chi-square df=9 critical value at alpha=0.05 is 16.919
+        self.assertAlmostEqual(chi2_sf(16.919, df=9), 0.05, places=3)
+
+        # Binomial exact and large-N tests
+        # 5000 wins out of 10000 at p0=0.50 -> p ~ 0.50
+        p_fair = binomial_one_sided_pvalue(5000, 10000, 0.50)
+        self.assertGreater(p_fair, 0.45)
+        self.assertLess(p_fair, 0.55)
+        # 5500 wins out of 10000 at p0=0.5303 -> highly significant (< 0.001)
+        p_edge = binomial_one_sided_pvalue(5500, 10000, 0.5303)
+        self.assertLess(p_edge, 0.001)
+
+        # Uniform digits 0..9 repeated -> Chi2 = 0, p = 1.0
+        uniform_ticks = generate_mock_ticks(list(range(10)) * 50)
+        res_uni = run_randomness_tests(uniform_ticks)
+        self.assertTrue(res_uni["valid"])
+        self.assertAlmostEqual(res_uni["chi2_stat"], 0.0, places=3)
+        self.assertAlmostEqual(res_uni["chi2_pvalue"], 1.0, places=3)
+        self.assertAlmostEqual(res_uni["even_pct"], 50.0, places=2)
+
+        # Skewed stream -> tiny chi2 p-value
+        skewed_ticks = generate_mock_ticks([0] * 450 + [1] * 50)
+        res_skew = run_randomness_tests(skewed_ticks)
+        self.assertLess(res_skew["chi2_pvalue"], 0.0001)
+        self.assertLess(res_skew["even_pvalue"], 0.0001)
+
+    def test_threshold_audit_pipeline(self):
+        digits = ([0, 2, 4, 6] + [1]) * 60  # 300 biased ticks
+        ticks = generate_mock_ticks(digits)
+        tester = ParityBacktester(stake=0.35, payout_multiplier=1.8857)
+        audit = tester.run_threshold_audit(ticks, prob_thresholds=(0.5303, 0.55))
+
+        self.assertIn("randomness", audit)
+        self.assertIn("profiles", audit)
+        self.assertIn("wilson_hurdle_default", audit["profiles"])
+        self.assertIn("point_p_0.5303", audit["profiles"])
+        self.assertGreater(audit["profiles"]["point_p_0.5303"]["total_trades"], 0)
 
 
 if __name__ == "__main__":

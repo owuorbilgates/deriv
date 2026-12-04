@@ -241,11 +241,16 @@ class DerivClient:
         }
         return await self.send_request(payload)
 
-    async def fetch_ticks_history(self, symbol: str, count: int = 100) -> Dict[str, Any]:
-        """Fetch historical ticks to pre-seed the 100-tick StrategyEngine buffer."""
+    async def fetch_ticks_history(
+        self,
+        symbol: str,
+        count: int = 100,
+        end: str = "latest"
+    ) -> Dict[str, Any]:
+        """Fetch historical ticks (supports pagination via `end` epoch or 'latest')."""
         payload = {
             "ticks_history": symbol,
-            "end": "latest",
+            "end": end,
             "style": "ticks",
             "count": count,
             "req_id": self._next_req_id()

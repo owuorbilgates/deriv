@@ -39,7 +39,17 @@ class TradingConfig:
     # -------------------------------------------------------------------------
     # Execution Modes
     # -------------------------------------------------------------------------
-    PAPER_TRADING_MODE: bool = os.getenv("DERIV_PAPER_TRADING", "false").lower() in ("1", "true", "yes")
+    # Default to paper trading ("true") for safety; live real-money trading
+    # must be explicitly opted into via --live (or DERIV_PAPER_TRADING=false + --live).
+    #
+    # Paper-only test overrides for .env (do NOT use on real-money accounts):
+    #   DERIV_PAPER_TRADING=true
+    #   DERIV_COOLDOWN_SECONDS=0
+    #   DERIV_MAX_CONSECUTIVE_LOSSES=1000
+    #   DERIV_DAILY_TAKE_PROFIT=1000
+    #   DERIV_DAILY_STOP_LOSS=90
+    #   DERIV_SCAN_ON_LOSS=false
+    PAPER_TRADING_MODE: bool = os.getenv("DERIV_PAPER_TRADING", "true").lower() in ("1", "true", "yes")
     SIMULATION_MODE: bool = os.getenv("DERIV_SIMULATION_MODE", "false").lower() in ("1", "true", "yes")
 
     # -------------------------------------------------------------------------

@@ -3,22 +3,30 @@ Unit Test Suite for Quantitative Parity Engine (Even/Odd Strategy).
 Tests all 5 mathematical models, Bayesian ensemble, EV calculations, and backtester.
 """
 
+import asyncio
+import contextlib
+import io
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from config import TradingConfig
+from main import DerivTradingBot, enforce_safety_guards, parse_arguments
 from parity_analyzer import ParityAnalyzer, RegimeStatus
 from parity_probability import EnsembleForecast, ParityProbabilityEngine
-from parity_strategy import ParityStrategyEngine
+from parity_strategy import ParityStrategyEngine, binom_sf
 from parity_backtest import (
     ParityBacktester,
     binomial_one_sided_pvalue,
     chi2_sf,
     run_randomness_tests,
 )
-from strategy import SignalType, TickData
+from risk_manager import RiskManager
+from strategy import SignalType, StrategySignal, TickData
+from trade_executor import TradeExecutor
 
 
 def generate_mock_ticks(digit_sequence, symbol="R_100", pip_size=2):
@@ -292,6 +300,256 @@ class TestParityBacktester(unittest.TestCase):
         self.assertIn("wilson_hurdle_default", audit["profiles"])
         self.assertIn("point_p_0.5303", audit["profiles"])
         self.assertGreater(audit["profiles"]["point_p_0.5303"]["total_trades"], 0)
+
+
+class TestParityExperimentalPipeline(unittest.TestCase):
+    """Tests for exec-test cadence, block reasons, min_probability, binom_sf, ledger, and safety guards."""
+
+    def test_exec_test_cadence_and_tag(self):
+        import random
+        strategy = ParityStrategyEngine(
+            min_ticks_required=100,
+            require_confidence_hurdle=True,
+            exec_test_mode=True,
+            exec_test_every_n=5,
+        )
+        # Pseudo-random fair coin flips: no edge, so non-N ticks return WAIT
+        random.seed(42)
+        fair_digits = [random.choice([0, 1]) for _ in range(200)]
+        strategy.seed_history(generate_mock_ticks(fair_digits))
+
+        signals = [strategy.evaluate_strategy(strategy.tick_history) for _ in range(10)]
+        for idx, sig in enumerate(signals, start=1):
+            if idx % 5 == 0:
+                self.assertIn(sig.signal_type, (SignalType.DIGITEVEN, SignalType.DIGITODD))
+                self.assertIn("[EXEC-TEST] NEGATIVE-EV EXPERIMENT", sig.reason)
+            else:
+                self.assertEqual(sig.signal_type, SignalType.WAIT)
+
+    def test_exec_test_picks_higher_p_and_respects_allow_flags(self):
+        strategy = ParityStrategyEngine(
+            min_ticks_required=50,
+            exec_test_mode=True,
+            exec_test_every_n=1,
+            allow_even=False,
+            allow_odd=True,
+        )
+        # Heavy even bias, but allow_even=False -> must pick DIGITODD
+        strategy.seed_history(generate_mock_ticks([0, 2, 4, 6, 1] * 20))
+        sig = strategy.evaluate_strategy(strategy.tick_history)
+        self.assertEqual(sig.signal_type, SignalType.DIGITODD)
+        self.assertIn("[EXEC-TEST] NEGATIVE-EV EXPERIMENT", sig.reason)
+
+    def test_block_reason_strings_and_dashboard_consistency(self):
+        import random
+        strategy = ParityStrategyEngine(
+            min_ticks_required=100,
+            require_confidence_hurdle=True,
+            min_ev_threshold=0.002,
+            default_payout_multiplier=1.8857,
+        )
+        random.seed(42)
+        fair_digits = [random.choice([0, 1]) for _ in range(200)]
+        strategy.seed_history(generate_mock_ticks(fair_digits))
+        sig = strategy.evaluate_strategy(strategy.tick_history)
+        self.assertEqual(sig.signal_type, SignalType.WAIT)
+        self.assertIn("blocked by -> ", sig.reason)
+        self.assertIn("Even:", sig.reason)
+        self.assertIn("Odd:", sig.reason)
+
+        dashboard = strategy.get_parity_dashboard("1HZ100V")
+        self.assertIn("blocked by -> ", dashboard)
+
+    def test_min_probability_path_and_experiment_tag(self):
+        # Moderate even bias (~58% even), CI lower bound might be < BE or EV negative at 1.8857,
+        # with confidence hurdle off and min_probability=0.51 it should qualify with EXPERIMENT tag.
+        strategy = ParityStrategyEngine(
+            min_ticks_required=50,
+            require_confidence_hurdle=False,
+            min_probability=0.51,
+            default_payout_multiplier=1.8857,
+            stake_amount=0.35,
+        )
+        digits = ([0, 2, 4] + [1, 3]) * 20  # 60% even
+        strategy.seed_history(generate_mock_ticks(digits))
+        sig = strategy.evaluate_strategy(strategy.tick_history)
+        self.assertEqual(sig.signal_type, SignalType.DIGITEVEN)
+        self.assertIn("EXPERIMENT", sig.reason)
+        self.assertNotIn("PARITY EXECUTION", sig.reason)
+
+        dashboard = strategy.get_parity_dashboard("1HZ100V")
+        self.assertIn("EXPERIMENT DIGITEVEN", dashboard)
+
+    def test_cached_report_forecast_reused(self):
+        strategy = ParityStrategyEngine(min_ticks_required=50)
+        strategy.seed_history(generate_mock_ticks([0, 1] * 30))
+        _, sig = strategy.on_new_tick("1HZ100V", 100.12, 2, 2000)
+        self.assertIsNotNone(strategy.last_report)
+        self.assertIsNotNone(strategy.last_forecast)
+
+        with patch.object(strategy.analyzer, "analyze", wraps=strategy.analyzer.analyze) as spy_analyze:
+            summary = strategy.get_distribution_summary()
+            dash = strategy.get_parity_dashboard("1HZ100V")
+            self.assertEqual(spy_analyze.call_count, 0)
+            self.assertIn("PARITY", summary)
+            self.assertIn("QUANTITATIVE PARITY ENGINE MONITOR", dash)
+
+    def test_binom_sf_known_values(self):
+        self.assertAlmostEqual(binom_sf(10, 10, 0.5), 1.0 / 1024.0, places=10)
+        self.assertAlmostEqual(binom_sf(2, 3, 0.5), 0.5, places=10)
+        self.assertAlmostEqual(binom_sf(0, 10, 0.5), 1.0, places=10)
+        self.assertAlmostEqual(binom_sf(11, 10, 0.5), 0.0, places=10)
+        self.assertAlmostEqual(binom_sf(50, 100, 0.5), 0.53979461869, places=6)
+        self.assertLess(binom_sf(70, 100, 0.5), 1e-4)
+
+    def test_ledger_accumulation_with_real_profit_and_fallback(self):
+        strategy = ParityStrategyEngine(stake_amount=0.35, default_payout_multiplier=1.8857)
+        # Real profit provided
+        strategy.on_trade_completed(status="won", barrier=0, profit=0.33, side="DIGITEVEN", p=0.52)
+        strategy.on_trade_completed(status="lost", barrier=0, profit=-0.35, side="DIGITODD", p=0.51)
+        # Fallback when profit=None
+        strategy.on_trade_completed(status="won", barrier=0, profit=None, side="DIGITEVEN", p=0.53)
+
+        self.assertEqual(len(strategy.ledger), 3)
+        self.assertEqual(strategy.ledger[0], {"side": "DIGITEVEN", "p": 0.52, "won": True, "profit": 0.33})
+        self.assertEqual(strategy.ledger[1], {"side": "DIGITODD", "p": 0.51, "won": False, "profit": -0.35})
+        self.assertAlmostEqual(strategy.ledger[2]["profit"], 0.31, places=2)
+        self.assertAlmostEqual(strategy.net_profit, 0.33 - 0.35 + 0.31, places=4)
+
+        # Trigger 100-trade milestone log
+        with self.assertLogs("ParityStrategyEngine", level="INFO") as cm:
+            for i in range(97):
+                strategy.on_trade_completed(
+                    status="won" if i % 2 == 0 else "lost",
+                    profit=0.31 if i % 2 == 0 else -0.35,
+                    side="DIGITEVEN",
+                    p=0.50,
+                )
+        self.assertTrue(any("[PARITY LEDGER @ 100 TRADES]" in msg for msg in cm.output))
+
+    def test_cli_safety_refusal_guards(self):
+        # 1. Plain run without --paper/--sim/--live when paper & sim are False -> REFUSED exit 2
+        base_cfg = TradingConfig(PAPER_TRADING_MODE=False, SIMULATION_MODE=False)
+        args_plain = parse_arguments([])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                enforce_safety_guards(args_plain, base_cfg)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("REFUSED", buf.getvalue())
+
+        # 2. --exec-test on non-paper/non-sim (even with --live) -> REFUSED exit 2
+        args_exec_live = parse_arguments(["--live", "--exec-test"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                enforce_safety_guards(args_exec_live, base_cfg)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("REFUSED", buf.getvalue())
+
+        # 3. --min-prob on non-paper/non-sim -> REFUSED exit 2
+        args_min_prob_live = parse_arguments(["--live", "--min-prob", "0.51"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                enforce_safety_guards(args_min_prob_live, base_cfg)
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("REFUSED", buf.getvalue())
+
+        # 4. --live alone with PAPER=False, SIM=False -> allowed
+        args_live = parse_arguments(["--live"])
+        enforce_safety_guards(args_live, base_cfg)
+
+        # 5. --exec-test and --min-prob with PAPER=True -> allowed
+        paper_cfg = TradingConfig(PAPER_TRADING_MODE=True, SIMULATION_MODE=False)
+        args_paper_exp = parse_arguments(["--real-sim", "--exec-test", "--min-prob", "0.51"])
+        enforce_safety_guards(args_paper_exp, paper_cfg)
+
+
+class TestParityExecutorAndRiskGuards(unittest.IsolatedAsyncioTestCase):
+    """Verify TradeExecutor parity wiring, Barrier log suppression, and live _pending_open guard."""
+
+    async def test_paper_settlement_updates_ledger_and_suppresses_barrier_zero_log(self):
+        cfg = TradingConfig(PAPER_TRADING_MODE=True, SIMULATION_MODE=False, STAKE_AMOUNT=0.35, DURATION=1)
+        rm = RiskManager(base_stake=0.35, paper_trading=True, cooldown_seconds=0.0)
+        strat = ParityStrategyEngine(stake_amount=0.35)
+        client = MagicMock()
+        executor = TradeExecutor(client=client, risk_manager=rm, config=cfg, strategy=strat)
+
+        sig = StrategySignal(
+            signal_type=SignalType.DIGITEVEN,
+            predicted_barrier=0,
+            confidence=0.54,
+            reason="[EXEC-TEST] NEGATIVE-EV EXPERIMENT",
+        )
+        entry_tick = TickData(symbol="1HZ100V", quote=100.11, pip_size=2, last_digit=1, epoch=1000)
+        opened = await executor.execute_signal(sig, entry_tick, "1HZ100V")
+        self.assertTrue(opened)
+
+        exit_tick = TickData(symbol="1HZ100V", quote=100.12, pip_size=2, last_digit=2, epoch=1001)
+        with self.assertLogs("TradeExecutor", level="INFO") as cm:
+            await executor.on_simulated_tick(exit_tick)
+
+        self.assertEqual(len(strat.ledger), 1)
+        self.assertEqual(strat.ledger[0]["side"], "DIGITEVEN")
+        self.assertAlmostEqual(strat.ledger[0]["p"], 0.54, places=4)
+        self.assertTrue(strat.ledger[0]["won"])
+        self.assertFalse(any("Barrier: [0]" in line for line in cm.output))
+
+    async def test_live_path_omits_barrier_and_blocks_concurrent_buys(self):
+        cfg = TradingConfig(PAPER_TRADING_MODE=False, SIMULATION_MODE=False, STAKE_AMOUNT=0.35, DURATION=1)
+        rm = RiskManager(base_stake=0.35, paper_trading=False, cooldown_seconds=0.0)
+        strat = ParityStrategyEngine(stake_amount=0.35)
+
+        buy_started = asyncio.Event()
+        allow_buy_finish = asyncio.Event()
+
+        async def slow_buy(**kwargs):
+            buy_started.set()
+            await allow_buy_finish.wait()
+            return {"buy": {"contract_id": 99901, "balance_after": 99.65}}
+
+        client = MagicMock()
+        client.buy_contract = AsyncMock(side_effect=slow_buy)
+        executor = TradeExecutor(client=client, risk_manager=rm, config=cfg, strategy=strat)
+
+        sig = StrategySignal(
+            signal_type=SignalType.DIGITODD,
+            predicted_barrier=0,
+            confidence=0.56,
+            reason="PARITY EXECUTION",
+        )
+        tick = TickData(symbol="1HZ100V", quote=100.13, pip_size=2, last_digit=3, epoch=1000)
+
+        t1 = asyncio.create_task(executor.execute_signal(sig, tick, "1HZ100V"))
+        await buy_started.wait()
+
+        # While first buy_contract is awaiting, second signal must be blocked synchronously
+        res2 = await executor.execute_signal(sig, tick, "1HZ100V")
+        self.assertFalse(res2)
+        self.assertEqual(client.buy_contract.call_count, 1)
+        self.assertIsNone(client.buy_contract.call_args.kwargs["barrier"])
+
+        allow_buy_finish.set()
+        res1 = await t1
+        self.assertTrue(res1)
+
+        # Settle contract and verify ledger received live profit and _pending_open cleared
+        await executor.handle_contract_update({
+            "proposal_open_contract": {
+                "contract_id": 99901,
+                "is_sold": 1,
+                "status": "won",
+                "profit": 0.31,
+                "payout": 0.66,
+                "buy_price": 0.35,
+                "exit_tick_display_value": "100.15",
+            }
+        })
+        self.assertFalse(rm._pending_open)
+        self.assertEqual(len(strat.ledger), 1)
+        self.assertAlmostEqual(strat.ledger[0]["profit"], 0.31, places=4)
+        self.assertEqual(strat.ledger[0]["side"], "DIGITODD")
 
 
 if __name__ == "__main__":

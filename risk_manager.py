@@ -101,6 +101,7 @@ class RiskManager:
         # Concurrency & Cooldown Controls
         self._trade_lock: asyncio.Lock = asyncio.Lock()
         self._active_trade_id: Optional[int] = None
+        self._pending_open: bool = False
         self._last_trade_closed_time: float = 0.0
         self._is_halted: bool = False
         self._halt_reason: str = ""
@@ -148,6 +149,9 @@ class RiskManager:
         if self._is_halted:
             return False, f"Trading halted: {self._halt_reason}"
 
+        if self._pending_open:
+            return False, "Order submission already in progress"
+
         if self.is_trade_active:
             return False, f"Active trade in progress (Contract ID: #{self._active_trade_id})"
 
@@ -186,6 +190,7 @@ class RiskManager:
         """Acquire lock for active contract."""
         await self._trade_lock.acquire()
         self._active_trade_id = contract_id
+        self._pending_open = False
         return True
 
     def release_trade_lock(self, outcome: TradeOutcome) -> None:
@@ -233,6 +238,7 @@ class RiskManager:
 
         self._last_trade_closed_time = time.time()
         self._active_trade_id = None
+        self._pending_open = False
         
         if self._trade_lock.locked():
             self._trade_lock.release()
@@ -241,9 +247,15 @@ class RiskManager:
         if self.net_pnl <= -self.daily_stop_loss:
             self._is_halted = True
             self._halt_reason = f"STOP_LOSS limit reached (-${self.daily_stop_loss:.2f})"
+            logger.critical(f"🛑 [HARD STOP] {self._halt_reason} | Net PnL: ${self.net_pnl:+.2f}")
         elif self.net_pnl >= self.daily_take_profit:
             self._is_halted = True
             self._halt_reason = f"TARGET_PROFIT achieved (+${self.daily_take_profit:.2f})"
+            logger.info(f"🏆 [TARGET ACHIEVED] {self._halt_reason} | Net PnL: ${self.net_pnl:+.2f}")
+        elif self.consecutive_losses >= self.max_consecutive_losses:
+            self._is_halted = True
+            self._halt_reason = f"Circuit breaker: {self.consecutive_losses} consecutive losses."
+            logger.critical(f"🛑 [CIRCUIT BREAKER] {self._halt_reason}")
 
     def get_summary(self) -> str:
         """Return performance summary string."""

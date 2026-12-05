@@ -67,8 +67,19 @@ def setup_logging(log_file: str, log_level_str: str) -> logging.Logger:
 class DerivTradingBot:
     """Central Asynchronous Bot Controller."""
 
-    def __init__(self, config: TradingConfig):
+    def __init__(
+        self,
+        config: TradingConfig,
+        exec_test: bool = False,
+        exec_test_every: int = 5,
+        min_probability: Optional[float] = None,
+        pin_symbol: bool = False,
+    ):
         self.config = config
+        self.exec_test = exec_test
+        self.exec_test_every = exec_test_every
+        self.min_probability = min_probability
+        self.pin_symbol = pin_symbol
         self.logger = logging.getLogger("DerivBot")
         
         # 1. Strategy Engine Selection
@@ -81,7 +92,10 @@ class DerivTradingBot:
                 default_payout_multiplier=config.PARITY_PAYOUT_MULTIPLIER,
                 allow_even=config.PARITY_ALLOW_EVEN,
                 allow_odd=config.PARITY_ALLOW_ODD,
-                stake_amount=config.STAKE_AMOUNT
+                stake_amount=config.STAKE_AMOUNT,
+                exec_test_mode=self.exec_test,
+                exec_test_every_n=self.exec_test_every,
+                min_probability=self.min_probability,
             )
         else:
             self.strategy = StrategyEngine(
@@ -152,9 +166,28 @@ class DerivTradingBot:
         self.logger.info("🚀 DERIV QUANTITATIVE TRADING BOT")
         self.logger.info(f"Execution Mode:     [{exec_mode}]")
         if self.config.STRATEGY_TYPE == "EVEN_ODD":
-            self.logger.info(f"Active Strategy:    [EVEN/ODD - Quantitative Parity Engine]")
-            self.logger.info(f"Execution Criteria: Lower 95% Wilson Bound > Break-Even Hurdle & EV > ${self.config.PARITY_MIN_EV:.4f}")
-            self.logger.info(f"Ensemble Models:    Rolling Windows (30%), Markov Transitions (25%), Sequences (20%), Digits (15%), Regimes (10%)")
+            self.logger.info("Active Strategy:    [EVEN/ODD - Quantitative Parity Engine]")
+            gate_label = (
+                "CI lower bound > BE"
+                if self.config.PARITY_REQUIRE_CONFIDENCE_HURDLE
+                else "point estimate > BE (no CI)"
+            )
+            if self.min_probability is not None:
+                gate_desc = f"{gate_label} | P > min_prob ({self.min_probability:.1%})"
+            else:
+                gate_desc = f"{gate_label} & EV > ${self.config.PARITY_MIN_EV:.4f}"
+            self.logger.info(f"Parity Gate:        {gate_desc}")
+            if self.exec_test:
+                self.logger.warning(
+                    f"Experimental Mode:  [EXEC-TEST every {self.exec_test_every} ticks] "
+                    f"⚠️ NEGATIVE-EV EXPERIMENT (pipeline verification only)"
+                )
+            if self.min_probability is not None:
+                self.logger.warning(
+                    f"Experimental Mode:  [MIN-PROB floor={self.min_probability:.1%}] "
+                    f"⚠️ NEGATIVE-EV EXPERIMENT (measurement only)"
+                )
+            self.logger.info("Ensemble Models:    Rolling Windows (30%), Markov Transitions (25%), Sequences (20%), Digits (15%), Regimes (10%)")
         else:
             self.logger.info(f"Selected Strategy:  [{self.strategy.strategy_mode}] (Separated Mode)")
             if self.strategy.strategy_mode == "DIFFERS":
@@ -162,7 +195,12 @@ class DerivTradingBot:
             else:
                 self.logger.info(f"Strategy Trigger:   Hot Digits >= {self.config.MATCH_HOT_THRESHOLD_PERCENT:.1f}% in {self.config.DIGIT_WINDOW_SIZE} ticks")
         strat_name = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
-        self.logger.info(f"On Loss Behavior:   Scan 13 indices for new momentum leader -> Switch market -> Continue on [{strat_name}]")
+        if self.pin_symbol:
+            self.logger.info(f"On Loss Behavior:   Pinned to [{self.config.SYMBOL}] (scanner & market switching disabled)")
+        elif not self.config.SCAN_ON_LOSS:
+            self.logger.info(f"On Loss Behavior:   Stay on active market (SCAN_ON_LOSS=false) -> Continue on [{strat_name}]")
+        else:
+            self.logger.info(f"On Loss Behavior:   Scan 13 indices for new momentum leader -> Switch market -> Continue on [{strat_name}]")
         self.logger.info(f"Candidate Markets:  {list(self.config.SCANNER_SYMBOLS)}")
         self.logger.info(f"Anti-Revenge Guard: {self.config.DIGIT_BLACKLIST_TRADES} trades quarantine on losing digits")
         self.logger.info(f"Stake Management:   Flat ${self.config.STAKE_AMOUNT:.2f} {self.config.CURRENCY} (Zero Martingale)")
@@ -201,18 +239,26 @@ class DerivTradingBot:
                         f"Real Balance: ${initial_balance:.2f} (UNTOUCHED). Starting Paper Bankroll: ${self.risk_manager.current_balance:.2f}."
                     )
 
-                # 2. Initial Multi-Market 5-Minute Momentum Scan on real Deriv charts
-                top_symbol, top_pct, _ = await self.scanner.scan_highest_momentum(self.client)
-                self.current_symbol = top_symbol
+                # 2. Symbol selection: pin_symbol or 5-Minute Momentum Scan
+                if self.pin_symbol:
+                    self.current_symbol = self.config.SYMBOL
+                    self.logger.info(f"📌 [PINNED SYMBOL] Using [{self.current_symbol}] (skipping initial momentum scan)")
+                else:
+                    top_symbol, top_pct, _ = await self.scanner.scan_highest_momentum(self.client)
+                    self.current_symbol = top_symbol
 
-                # 3. Seed Strategy with 100 REAL historical ticks
+                # 2b. Fetch live parity quotes so BE/EV use real Deriv payouts
+                if self.config.STRATEGY_TYPE == "EVEN_ODD":
+                    await self._refresh_parity_proposals(self.current_symbol)
+
+                # 3. Seed Strategy with historical ticks
                 await self._seed_market_history(self.current_symbol)
 
                 # 4. Subscribe to REAL live market ticks
                 await self.client.subscribe_ticks(self.current_symbol)
 
-                # 5. Start background scanner
-                if not self._scanner_task or self._scanner_task.done():
+                # 5. Start background scanner (unless symbol is pinned)
+                if not self.pin_symbol and (not self._scanner_task or self._scanner_task.done()):
                     self._scanner_task = asyncio.create_task(self._scanner_loop(), name="MarketScannerLoop")
 
                 # 6. Main monitoring loop
@@ -242,6 +288,56 @@ class DerivTradingBot:
                 reconnected = await self.client.reconnect_loop()
                 if not reconnected:
                     break
+
+    async def _refresh_parity_proposals(self, symbol: str) -> None:
+        """Fetch live DIGITEVEN/DIGITODD quotes, log real payout multipliers, and wire into strategy."""
+        if not isinstance(self.strategy, ParityStrategyEngine):
+            return
+        try:
+            even_q, odd_q = await asyncio.gather(
+                self.client.get_proposal(
+                    "DIGITEVEN",
+                    symbol,
+                    self.config.STAKE_AMOUNT,
+                    duration=self.config.DURATION,
+                    duration_unit=self.config.DURATION_UNIT,
+                    currency=self.config.CURRENCY,
+                ),
+                self.client.get_proposal(
+                    "DIGITODD",
+                    symbol,
+                    self.config.STAKE_AMOUNT,
+                    duration=self.config.DURATION,
+                    duration_unit=self.config.DURATION_UNIT,
+                    currency=self.config.CURRENCY,
+                ),
+                return_exceptions=True,
+            )
+            live_proposals: Dict[str, Dict[str, float]] = {}
+            for ctype, q in (("DIGITEVEN", even_q), ("DIGITODD", odd_q)):
+                if isinstance(q, dict) and q.get("ask_price", 0) > 0 and q.get("payout", 0) > 0:
+                    live_proposals[ctype] = q
+                    real_mult = q["payout"] / q["ask_price"]
+                    be_pct = (q["ask_price"] / q["payout"]) * 100.0
+                    self.logger.info(
+                        f"💰 [LIVE PROPOSAL] {ctype} on [{symbol}]: "
+                        f"ask=${q['ask_price']:.2f}, payout=${q['payout']:.2f}, "
+                        f"multiplier={real_mult:.4f}x (BE={be_pct:.2f}%)"
+                    )
+                    if abs(real_mult - self.config.PARITY_PAYOUT_MULTIPLIER) > 0.001:
+                        self.logger.warning(
+                            f"⚠️ Real {ctype} payout multiplier ({real_mult:.4f}x) differs from "
+                            f"PARITY_PAYOUT_MULTIPLIER ({self.config.PARITY_PAYOUT_MULTIPLIER:.4f}x)!"
+                        )
+            if live_proposals:
+                self.strategy.latest_proposals.update(live_proposals)
+            else:
+                self.logger.warning(
+                    f"⚠️ Could not fetch live parity proposals for [{symbol}]; "
+                    f"falling back to PARITY_PAYOUT_MULTIPLIER={self.config.PARITY_PAYOUT_MULTIPLIER:.4f}x."
+                )
+        except Exception as e:
+            self.logger.warning(f"Notice refreshing parity proposals for [{symbol}]: {e}")
 
     async def _seed_market_history(self, symbol: str) -> None:
         """Pre-fill window immediately using real Deriv historical ticks."""
@@ -298,6 +394,8 @@ class DerivTradingBot:
                     self.current_symbol = top_symbol
 
                     await self.client.unsubscribe_ticks(old_symbol)
+                    if self.config.STRATEGY_TYPE == "EVEN_ODD":
+                        await self._refresh_parity_proposals(self.current_symbol)
                     await self._seed_market_history(self.current_symbol)
                     await self.client.subscribe_ticks(self.current_symbol)
 
@@ -308,7 +406,7 @@ class DerivTradingBot:
 
     async def _on_trade_settled(self, outcome: TradeOutcome) -> None:
         """Handle post-trade events. When a loss occurs, scan for a new market while staying on the chosen strategy."""
-        if outcome.status == "lost":
+        if outcome.status == "lost" and self.config.SCAN_ON_LOSS and not self.pin_symbol:
             strat_label = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
             self.logger.warning(
                 f"💥 [LOSS EVENT] Trade #{outcome.contract_id} lost on [{outcome.symbol}]. "
@@ -364,6 +462,8 @@ class DerivTradingBot:
                 self.current_symbol = top_symbol
 
                 await self.client.unsubscribe_ticks(old_symbol)
+                if self.config.STRATEGY_TYPE == "EVEN_ODD":
+                    await self._refresh_parity_proposals(self.current_symbol)
                 await self._seed_market_history(self.current_symbol)
                 await self.client.subscribe_ticks(self.current_symbol)
             else:
@@ -375,6 +475,14 @@ class DerivTradingBot:
 
         except Exception as e:
             self.logger.error(f"Error during post-loss market switch: {e}", exc_info=True)
+
+    def _format_tick_summary(self) -> str:
+        """Format tick summary, reusing cached report/forecast when available."""
+        last_report = getattr(self.strategy, "last_report", None)
+        last_forecast = getattr(self.strategy, "last_forecast", None)
+        if last_report is not None and last_forecast is not None and hasattr(self.strategy, "format_distribution_summary"):
+            return self.strategy.format_distribution_summary(last_report, last_forecast)
+        return self.strategy.get_distribution_summary()
 
     async def _on_tick_received(self, msg: Dict[str, Any]) -> None:
         """Handle incoming real market ticks streamed from Deriv."""
@@ -402,7 +510,7 @@ class DerivTradingBot:
         mode_tag = " [REAL-SIM]" if self.config.PAPER_TRADING_MODE else ""
         self.logger.info(
             f"📈 [TICK{mode_tag}] {symbol} | Spot: {formatted_quote} | Digit: [{tick.last_digit}] | "
-            f"{self.strategy.get_distribution_summary()}"
+            f"{self._format_tick_summary()}"
         )
 
         if signal.signal_type in (SignalType.DIGITDIFF, SignalType.DIGITMATCH, SignalType.DIGITEVEN, SignalType.DIGITODD):
@@ -445,7 +553,7 @@ class DerivTradingBot:
 
             self.logger.info(
                 f"📈 [OFFLINE TICK] {self.current_symbol} | Spot: {sim_spot:.{pip_size}f} | "
-                f"Digit: [{tick.last_digit}] | {self.strategy.get_distribution_summary()}"
+                f"Digit: [{tick.last_digit}] | {self._format_tick_summary()}"
             )
 
             await self.executor.on_simulated_tick(tick)
@@ -530,7 +638,7 @@ def prompt_matches_differs_submode(default_mode: str = "DIFFERS") -> str:
         return default_mode
 
 
-def parse_arguments() -> argparse.Namespace:
+def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """CLI Argument parser."""
     parser = argparse.ArgumentParser(
         description="Deriv Dynamic Match/Differs Quantitative Trading Bot"
@@ -539,12 +647,17 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--real-sim", action="store_true", help="Run Real Deriv Simulation (live Deriv ticks & momentum, local paper orders)")
     parser.add_argument("--paper", action="store_true", help="Alias for --real-sim")
     parser.add_argument("--sim", action="store_true", help="Run offline synthetic simulation (no internet required)")
+    parser.add_argument("--live", action="store_true", help="Explicitly opt into live real-money trading (required when not in paper or sim mode)")
     
     # Strategy & parameters
     parser.add_argument("--strategy", "-s", choices=["MATCHES_DIFFERS", "EVEN_ODD", "parity", "matches-differs", "1", "2"], help="Strategy: [1] MATCHES_DIFFERS or [2] EVEN_ODD (parity)")
     parser.add_argument("--mode", "-m", choices=["DIFFERS", "MATCH", "1", "2"], help="Matches/Differs sub-mode: [1] DIFFERS or [2] MATCH")
     parser.add_argument("--parity-min-ev", type=float, help="Minimum EV threshold in USD for Parity trades (default: 0.002)")
     parser.add_argument("--no-confidence-hurdle", action="store_true", help="Disable lower 95%% Wilson confidence bound hurdle")
+    parser.add_argument("--exec-test", action="store_true", help="PAPER/SIM ONLY: Force parity trade every N ticks for pipeline verification (NEGATIVE-EV EXPERIMENT)")
+    parser.add_argument("--exec-test-every", type=int, default=5, help="Tick cadence for --exec-test (default: 5)")
+    parser.add_argument("--min-prob", type=float, default=None, help="PAPER/SIM ONLY: Minimum probability floor for parity experiment (NEGATIVE-EV EXPERIMENT)")
+    parser.add_argument("--pin-symbol", action="store_true", help="Pin to configured --symbol / DERIV_SYMBOL and disable scanner & post-loss market switching")
     parser.add_argument("--match-cap", type=int, default=2, help="Max Match trades before reverting to Differs (default: 2)")
     parser.add_argument("--window-size", "--ticks", type=int, help="Rolling digit history window size (default: 1000 ticks to match Deriv platform)")
     parser.add_argument("--symbol", type=str, help="Initial Volatility Index (e.g. R_100)")
@@ -556,8 +669,37 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--static-mode", action="store_true", help="Disable dynamic mode switching")
     parser.add_argument("--stop-loss", type=float, help="Session Stop-Loss in USD (default: 25.00)")
     parser.add_argument("--take-profit", type=float, help="Session Take-Profit in USD (default: 5.00)")
+    parser.add_argument("--cooldown", type=float, default=None, help="Post-trade cooldown in seconds (default: 3.0)")
+    parser.add_argument("--max-consec-losses", type=int, default=None, help="Circuit breaker max consecutive losses (default: 6)")
     parser.add_argument("--scanner-interval", type=float, help="Seconds between momentum scans (default: 60)")
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def enforce_safety_guards(args: argparse.Namespace, active_config: TradingConfig) -> None:
+    """
+    Block experimental flags outside paper/sim modes and block real-money trading
+    unless --live is explicitly passed.
+    """
+    is_paper_or_sim = bool(active_config.PAPER_TRADING_MODE or active_config.SIMULATION_MODE)
+    has_experimental_flag = bool(args.exec_test or (args.min_prob is not None))
+
+    if args.live and (args.real_sim or args.paper or args.sim):
+        print("REFUSED: Cannot combine --live with --real-sim, --paper, or --sim.")
+        sys.exit(2)
+
+    if has_experimental_flag and not is_paper_or_sim:
+        print(
+            "REFUSED: Experimental flags (--exec-test, --min-prob) are blocked outside "
+            "PAPER_TRADING_MODE or SIMULATION_MODE."
+        )
+        sys.exit(2)
+
+    if not is_paper_or_sim and not args.live:
+        print(
+            "REFUSED: Real-money live trading requires --live "
+            "(or pass --real-sim / --paper / --sim for safe simulation)."
+        )
+        sys.exit(2)
 
 
 async def main() -> None:
@@ -570,6 +712,9 @@ async def main() -> None:
     elif args.sim:
         overrides["SIMULATION_MODE"] = True
         overrides["PAPER_TRADING_MODE"] = False
+    elif args.live:
+        overrides["PAPER_TRADING_MODE"] = False
+        overrides["SIMULATION_MODE"] = False
 
     # Strategy Type & Sub-mode parsing
     if args.strategy:
@@ -615,13 +760,24 @@ async def main() -> None:
         overrides["DAILY_STOP_LOSS"] = args.stop_loss
     if args.take_profit:
         overrides["DAILY_TAKE_PROFIT"] = args.take_profit
+    if args.cooldown is not None:
+        overrides["COOLDOWN_SECONDS"] = args.cooldown
+    if args.max_consec_losses is not None:
+        overrides["MAX_CONSECUTIVE_LOSSES"] = args.max_consec_losses
     if args.scanner_interval:
         overrides["SCANNER_INTERVAL_SECONDS"] = args.scanner_interval
 
     active_config = TradingConfig(**{**CONFIG.__dict__, **overrides})
+    enforce_safety_guards(args, active_config)
     setup_logging(active_config.LOG_FILE, active_config.LOG_LEVEL)
 
-    bot = DerivTradingBot(active_config)
+    bot = DerivTradingBot(
+        active_config,
+        exec_test=args.exec_test,
+        exec_test_every=args.exec_test_every,
+        min_probability=args.min_prob,
+        pin_symbol=args.pin_symbol,
+    )
 
     loop = asyncio.get_running_loop()
     def handle_exit():

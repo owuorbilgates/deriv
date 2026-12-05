@@ -316,6 +316,42 @@ class DerivClient:
             proposal_req["barrier"] = str(barrier)
         return await self.send_request(proposal_req)
 
+    async def get_proposal(
+        self,
+        contract_type: str,
+        symbol: str,
+        stake: float,
+        duration: int = 1,
+        duration_unit: str = "t",
+        currency: str = "USD",
+    ) -> Optional[Dict[str, float]]:
+        """
+        Request a price proposal (quote only, no purchase) from Deriv.
+        Returns {"ask_price": float, "payout": float} or None if the request fails.
+        """
+        try:
+            resp = await self.fetch_proposal(
+                symbol=symbol,
+                contract_type=contract_type,
+                stake=stake,
+                duration=duration,
+                barrier=None,
+                duration_unit=duration_unit,
+                currency=currency,
+            )
+            if not isinstance(resp, dict) or "error" in resp or "proposal" not in resp:
+                err_msg = resp.get("error", {}).get("message") if isinstance(resp, dict) else "No response"
+                logger.warning(f"Proposal quote failed for {contract_type} on {symbol}: {err_msg}")
+                return None
+            p = resp["proposal"]
+            return {
+                "ask_price": float(p.get("ask_price", stake)),
+                "payout": float(p.get("payout", 0.0)),
+            }
+        except Exception as e:
+            logger.warning(f"Proposal quote error for {contract_type} on {symbol}: {e}")
+            return None
+
     async def fetch_parity_proposals(
         self,
         symbol: str,

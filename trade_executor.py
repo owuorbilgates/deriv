@@ -47,6 +47,39 @@ class TradeExecutor:
         # Callback for trade settlement events (e.g. market re-scan on loss)
         self.on_trade_settled: Optional[Callable[[TradeOutcome], Coroutine[Any, Any, None]]] = None
 
+    def _notify_strategy(
+        self,
+        status: str,
+        barrier: int,
+        profit: float,
+        contract_type: str,
+        confidence: Optional[float] = None,
+    ) -> None:
+        """Forward trade settlement outcome to the active strategy engine."""
+        if not self.strategy:
+            return
+        if hasattr(self.strategy, "ledger"):
+            self.strategy.on_trade_completed(
+                status=status,
+                barrier=barrier,
+                profit=profit,
+                side=contract_type,
+                p=confidence,
+            )
+        else:
+            self.strategy.on_trade_completed(status=status, barrier=barrier)
+
+    def _parity_payout_multiplier(self, contract_type: str) -> float:
+        """Resolve parity payout multiplier from live proposal quotes or config default."""
+        if self.strategy and hasattr(self.strategy, "latest_proposals"):
+            quote = self.strategy.latest_proposals.get(contract_type)
+            if quote:
+                ask = float(quote.get("ask_price", 0.0))
+                payout = float(quote.get("payout", 0.0))
+                if ask > 0 and payout > 0:
+                    return payout / ask
+        return self.config.PARITY_PAYOUT_MULTIPLIER
+
     async def execute_signal(self, signal: StrategySignal, current_tick: TickData, target_symbol: Optional[str] = None) -> bool:
         """Evaluate and execute a trading signal."""
         if signal.signal_type == SignalType.WAIT:
@@ -61,9 +94,11 @@ class TradeExecutor:
             logger.info(f"⏸️ Trade skipped: {reason}")
             return False
 
+        is_parity = signal.signal_type in (SignalType.DIGITEVEN, SignalType.DIGITODD)
+        barrier_tag = "" if is_parity else f"Barrier={signal.predicted_barrier} | "
         logger.info(
             f"⚡ [EXECUTION TRIGGER] Symbol={active_symbol} | Type={signal.signal_type.value} | "
-            f"Barrier={signal.predicted_barrier} | Stake=${current_stake:.2f} {self.config.CURRENCY} | "
+            f"{barrier_tag}Stake=${current_stake:.2f} {self.config.CURRENCY} | "
             f"Confidence={signal.confidence:.0%}"
         )
         logger.info(f"   Rationale: {signal.reason}")
@@ -73,24 +108,27 @@ class TradeExecutor:
             return await self._execute_simulated_trade(signal, current_tick, current_stake, active_symbol)
 
         # 3. Live Trade Execution via Deriv WebSocket API (Real Money)
+        self.risk_manager._pending_open = True
         try:
             response = await self.client.buy_contract(
                 symbol=active_symbol,
                 contract_type=signal.signal_type.value,
                 stake=current_stake,
                 duration=self.config.DURATION,
-                barrier=signal.predicted_barrier,
+                barrier=None if is_parity else signal.predicted_barrier,
                 duration_unit=self.config.DURATION_UNIT,
                 currency=self.config.CURRENCY
             )
 
             if "error" in response:
+                self.risk_manager._pending_open = False
                 logger.error(f"❌ Trade execution rejected: {response['error'].get('message')}")
                 return False
 
             buy_data = response.get("buy", {})
             contract_id = buy_data.get("contract_id")
             if not contract_id:
+                self.risk_manager._pending_open = False
                 logger.error(f"Malformed buy response from Deriv: {response}")
                 return False
 
@@ -103,6 +141,7 @@ class TradeExecutor:
                 "symbol": active_symbol,
                 "stake": current_stake,
                 "barrier": signal.predicted_barrier,
+                "confidence": signal.confidence,
                 "duration": self.config.DURATION,
                 "start_tick": current_tick.last_digit,
                 "ticks_seen": 0
@@ -111,6 +150,7 @@ class TradeExecutor:
             return True
 
         except Exception as e:
+            self.risk_manager._pending_open = False
             logger.error(f"Exception during trade execution: {e}", exc_info=True)
             return False
 
@@ -158,18 +198,25 @@ class TradeExecutor:
 
         self.risk_manager.release_trade_lock(outcome)
 
-        if self.strategy:
-            self.strategy.on_trade_completed(status=status, barrier=barrier)
+        self._notify_strategy(
+            status=status,
+            barrier=barrier,
+            profit=profit,
+            contract_type=contract_type,
+            confidence=ctx.get("confidence"),
+        )
 
         balance_after = poc.get("balance_after")
         if balance_after is not None:
             self.risk_manager.update_balance(float(balance_after))
 
+        is_parity = contract_type in (SignalType.DIGITEVEN.value, SignalType.DIGITODD.value)
+        barrier_info = "" if is_parity else f" (Barrier: [{barrier}])"
         result_icon = "🎉 WIN" if status == "won" else "💥 LOSS"
         logger.info(
             f"{result_icon} Contract #{contract_id} Settled! | "
             f"Type: {contract_type} | Result: {status.upper()} | Profit/Loss: ${profit:+.2f} | "
-            f"Exit Digit: [{exit_digit}] (Barrier: [{barrier}]) | "
+            f"Exit Digit: [{exit_digit}]{barrier_info} | "
             f"{self.risk_manager.get_summary()}"
         )
 
@@ -189,9 +236,11 @@ class TradeExecutor:
         """Execute a simulated paper-trading position locally on the machine."""
         sim_id = random.randint(10000000, 99999999)
         mode_label = "REAL-DERIV SIMULATION" if self.config.PAPER_TRADING_MODE else "OFFLINE SIM"
+        is_parity = signal.signal_type in (SignalType.DIGITEVEN, SignalType.DIGITODD)
+        barrier_tag = "" if is_parity else f"Barrier: {signal.predicted_barrier} | "
         logger.info(
             f"📝 [{mode_label} ORDER PLACED] ID: #{sim_id} | Symbol: {symbol} | Type: {signal.signal_type.value} | "
-            f"Barrier: {signal.predicted_barrier} | Stake: ${stake:.2f} (Local Execution, Zero Risk)"
+            f"{barrier_tag}Stake: ${stake:.2f} (Local Execution, Zero Risk)"
         )
 
         await self.risk_manager.acquire_trade_lock(sim_id)
@@ -200,6 +249,7 @@ class TradeExecutor:
             "contract_id": sim_id,
             "contract_type": signal.signal_type.value,
             "barrier": signal.predicted_barrier,
+            "confidence": signal.confidence,
             "stake": stake,
             "symbol": symbol,
             "start_epoch": current_tick.epoch,
@@ -234,13 +284,15 @@ class TradeExecutor:
                 elif contract_type == SignalType.DIGITEVEN.value:
                     # DIGITEVEN wins if exit digit is even (0, 2, 4, 6, 8)
                     won = (exit_digit % 2 == 0)
-                    profit = round(stake * 0.8857, 2) if won else -stake
-                    payout = round(stake * 1.8857, 2) if won else 0.0
+                    mult = self._parity_payout_multiplier(contract_type)
+                    payout = round(stake * mult, 2) if won else 0.0
+                    profit = round(payout - stake, 2) if won else -stake
                 elif contract_type == SignalType.DIGITODD.value:
                     # DIGITODD wins if exit digit is odd (1, 3, 5, 7, 9)
                     won = (exit_digit % 2 != 0)
-                    profit = round(stake * 0.8857, 2) if won else -stake
-                    payout = round(stake * 1.8857, 2) if won else 0.0
+                    mult = self._parity_payout_multiplier(contract_type)
+                    payout = round(stake * mult, 2) if won else 0.0
+                    profit = round(payout - stake, 2) if won else -stake
                 else:
                     won = False
                     profit = -stake
@@ -263,16 +315,23 @@ class TradeExecutor:
                 del self._simulated_trades[sim_id]
                 self.risk_manager.release_trade_lock(outcome)
 
-                if self.strategy:
-                    self.strategy.on_trade_completed(status=status, barrier=barrier)
+                self._notify_strategy(
+                    status=status,
+                    barrier=barrier,
+                    profit=profit,
+                    contract_type=contract_type,
+                    confidence=trade.get("confidence"),
+                )
 
+                is_parity = contract_type in (SignalType.DIGITEVEN.value, SignalType.DIGITODD.value)
+                barrier_info = "" if is_parity else f" vs Barrier: [{barrier}]"
                 mode_label = "REAL-DERIV SIM" if self.config.PAPER_TRADING_MODE else "OFFLINE SIM"
                 result_icon = f"🎉 {mode_label} WIN" if won else f"💥 {mode_label} LOSS"
                 logger.info(
                     f"{result_icon} [#{trade['contract_id']}] {status.upper()} | "
-                    f"Type: {contract_type} | Profit: ${profit:+.2f} | Exit: [{exit_digit}] vs Barrier: [{barrier}] | "
+                    f"Type: {contract_type} | Profit: ${profit:+.2f} | Exit: [{exit_digit}]{barrier_info} | "
                     f"{self.risk_manager.get_summary()}"
                 )
 
                 if self.on_trade_settled:
-                    await self.on_trade_settled(outcome)
+                    asyncio.create_task(self.on_trade_settled(outcome))

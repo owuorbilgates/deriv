@@ -22,7 +22,7 @@ import signal
 import sys
 import time
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import CONFIG, TradingConfig, resolve_pip_size
 from deriv_client import DerivClient
@@ -74,12 +74,14 @@ class DerivTradingBot:
         exec_test_every: int = 5,
         min_probability: Optional[float] = None,
         pin_symbol: bool = False,
+        event_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ):
         self.config = config
         self.exec_test = exec_test
         self.exec_test_every = exec_test_every
         self.min_probability = min_probability
         self.pin_symbol = pin_symbol
+        self._event_callback = event_callback
         self.logger = logging.getLogger("DerivBot")
         
         # 1. Strategy Engine Selection
@@ -152,6 +154,15 @@ class DerivTradingBot:
 
         self._shutdown_event = asyncio.Event()
         self._scanner_task: Optional[asyncio.Task] = None
+
+    def _emit_event(self, event_type: str, data: Dict[str, Any]) -> None:
+        """Forward optional telemetry events to external UI listeners without interrupting trading."""
+        if not self._event_callback:
+            return
+        try:
+            self._event_callback(event_type, data)
+        except Exception:
+            pass
 
     async def start(self) -> None:
         """Start bot execution."""
@@ -244,8 +255,9 @@ class DerivTradingBot:
                     self.current_symbol = self.config.SYMBOL
                     self.logger.info(f"📌 [PINNED SYMBOL] Using [{self.current_symbol}] (skipping initial momentum scan)")
                 else:
-                    top_symbol, top_pct, _ = await self.scanner.scan_highest_momentum(self.client)
+                    top_symbol, top_pct, scan_results = await self.scanner.scan_highest_momentum(self.client)
                     self.current_symbol = top_symbol
+                    self._emit_event("scanner", {"top_symbol": top_symbol, "top_pct": top_pct, "results": scan_results})
 
                 # 2b. Fetch live parity quotes so BE/EV use real Deriv payouts
                 if self.config.STRATEGY_TYPE == "EVEN_ODD":
@@ -256,6 +268,10 @@ class DerivTradingBot:
 
                 # 4. Subscribe to REAL live market ticks
                 await self.client.subscribe_ticks(self.current_symbol)
+                self._emit_event("status", {
+                    "status": "running",
+                    "status_message": f"Streaming live ticks on {self.current_symbol}",
+                })
 
                 # 5. Start background scanner (unless symbol is pinned)
                 if not self.pin_symbol and (not self._scanner_task or self._scanner_task.done()):
@@ -383,7 +399,8 @@ class DerivTradingBot:
                 if self.risk_manager.is_trade_active:
                     continue
 
-                top_symbol, top_pct, _ = await self.scanner.scan_highest_momentum(self.client)
+                top_symbol, top_pct, scan_results = await self.scanner.scan_highest_momentum(self.client)
+                self._emit_event("scanner", {"top_symbol": top_symbol, "top_pct": top_pct, "results": scan_results})
 
                 if top_symbol != self.current_symbol:
                     self.logger.info(
@@ -406,6 +423,7 @@ class DerivTradingBot:
 
     async def _on_trade_settled(self, outcome: TradeOutcome) -> None:
         """Handle post-trade events. When a loss occurs, scan for a new market while staying on the chosen strategy."""
+        self._emit_event("trade_settled", {"outcome": outcome})
         if outcome.status == "lost" and self.config.SCAN_ON_LOSS and not self.pin_symbol:
             strat_label = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
             self.logger.warning(
@@ -446,10 +464,11 @@ class DerivTradingBot:
                 return
 
             # Live Trading & Real Deriv Simulation:
-            top_symbol, top_pct, _ = await self.scanner.scan_highest_momentum(
+            top_symbol, top_pct, scan_results = await self.scanner.scan_highest_momentum(
                 self.client,
                 exclude_symbol=losing_symbol
             )
+            self._emit_event("scanner", {"top_symbol": top_symbol, "top_pct": top_pct, "results": scan_results})
 
             if top_symbol != self.current_symbol:
                 strat_label = getattr(self.strategy, "strategy_mode", self.config.STRATEGY_TYPE)
@@ -516,6 +535,8 @@ class DerivTradingBot:
         if signal.signal_type in (SignalType.DIGITDIFF, SignalType.DIGITMATCH, SignalType.DIGITEVEN, SignalType.DIGITODD):
             await self.executor.execute_signal(signal, tick, self.current_symbol)
 
+        self._emit_event("tick", {"tick": tick, "signal": signal})
+
     async def _run_offline_simulation_mode(self) -> None:
         """Offline simulation loop using synthetic ticks."""
         self.logger.info("🧪 RUNNING IN OFFLINE SIMULATION MODE (Synthetic Random Walk)")
@@ -536,6 +557,10 @@ class DerivTradingBot:
                 epoch=epoch
             ))
         self.strategy.seed_history(initial_ticks)
+        self._emit_event("status", {
+            "status": "running",
+            "status_message": f"Offline simulation running on {self.current_symbol}",
+        })
 
         while not self._shutdown_event.is_set() and not self.risk_manager.is_halted:
             sim_spot += round(random.uniform(-0.40, 0.40), pip_size)
@@ -560,6 +585,8 @@ class DerivTradingBot:
 
             if signal.signal_type in (SignalType.DIGITDIFF, SignalType.DIGITMATCH, SignalType.DIGITEVEN, SignalType.DIGITODD):
                 await self.executor.execute_signal(signal, tick, self.current_symbol)
+
+            self._emit_event("tick", {"tick": tick, "signal": signal})
 
             await asyncio.sleep(1.0)
 

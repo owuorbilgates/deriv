@@ -80,9 +80,20 @@ class DerivClient:
         self._listener_task: Optional[asyncio.Task] = None
         self._ping_task: Optional[asyncio.Task] = None
 
+    def _ws_is_open(self) -> bool:
+        if self._ws is None:
+            return False
+        closed = getattr(self._ws, "closed", None)
+        if closed is not None:
+            return not closed
+        state = getattr(self._ws, "state", None)
+        if state is not None:
+            return getattr(state, "name", str(state)).upper() == "OPEN"
+        return True
+
     @property
     def is_connected(self) -> bool:
-        return self._is_connected and self._ws is not None and not self._ws.closed
+        return self._is_connected and self._ws_is_open()
 
     @property
     def is_authorized(self) -> bool:
@@ -574,6 +585,6 @@ class DerivClient:
             self._ping_task.cancel()
         if self._listener_task and not self._listener_task.done():
             self._listener_task.cancel()
-        if self._ws and not self._ws.closed:
+        if self._ws_is_open():
             await self._ws.close()
         logger.info("Deriv WebSocket disconnected.")
